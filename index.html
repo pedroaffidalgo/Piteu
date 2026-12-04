@@ -155,6 +155,14 @@ input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid v
 .seg button[aria-pressed="true"]{background:var(--card);box-shadow:0 1px 3px rgba(0,0,0,.12)}
 .scanner{position:relative;border-radius:18px;overflow:hidden;background:var(--bg);border:2px dashed var(--line);min-height:190px}
 .scanner.live{border-style:solid;border-color:var(--accent)}
+.scanner.hit{border-color:#2ecc71}
+.scanner.hit #reader video{filter:brightness(1.25)}
+.scanCtl{position:absolute;top:10px;right:10px;display:flex;gap:8px;z-index:5}
+.scanCtl button{min-width:44px;height:44px;padding:0 12px;border-radius:99px;border:0;background:rgba(0,0,0,.55);color:#fff;font:inherit;font-weight:800;font-size:14px;display:grid;place-items:center;cursor:pointer;-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
+.scanCtl button[aria-pressed="true"]{background:#ffd54a;color:#222}
+.scanCtl button[hidden]{display:none}
+.scanMsg{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);z-index:5;background:rgba(0,0,0,.6);color:#fff;font-size:13px;font-weight:700;padding:6px 12px;border-radius:99px;max-width:90%;text-align:center;pointer-events:none}
+.scanMsg[hidden]{display:none}
 #reader{width:100%}
 #reader video{width:100%!important;height:auto!important;display:block;border-radius:16px}
 .scanIdle{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;text-align:center;padding:20px 16px;min-height:190px;color:var(--ink)}
@@ -278,6 +286,8 @@ nav.tabs .scanbtn span.o{width:56px;height:56px;border-radius:50%;background:var
       <div id="codeBox" hidden style="display:flex;flex-direction:column;gap:10px">
         <div class="scanner" id="scanWrap">
           <div id="reader"></div>
+          <div class="scanCtl"><button type="button" id="zoomBtn" hidden aria-label="Mudar zoom"></button><button type="button" id="torchBtn" hidden aria-pressed="false" aria-label="Lanterna"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 2h8v5l-2 3v12h-4V10L8 7z"/><path d="M12 14v2"/></svg></button></div>
+          <div class="scanMsg" id="scanMsg" hidden></div>
           <div class="scanIdle" id="scanIdle">
             <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7V4h3M21 7V4h-3M3 17v3h3M21 17v3h-3"/><path d="M7 8v8M10 8v8M12.5 8v8M15 8v8M17 8v8"/></svg>
             <b>Ler código de barras</b>
@@ -762,47 +772,104 @@ function updateAnalyze(){$('#analyze').disabled=!apiKey||(mode==='foto'?!file:!$
   if(!apiKey)setStatus('Para analisar, guarda primeiro a tua chave do Gemini no separador Perfil.');else if($('#status').textContent.startsWith('Para analisar'))setStatus('')}
 
 /* ---------- código de barras ---------- */
-let qr=null, camOn=false, busyCode=false;
+let qr=null, camOn=false, busyCode=false, zoomOpts=[], zoomIx=0, torchOn=false, lastCode='', lastT=0, hintTimer=null, actx=null;
 function loadQrLib(){
   if(window.Html5Qrcode)return Promise.resolve();
   return new Promise((res,rej)=>{const s=document.createElement('script');s.src='html5-qrcode.min.js';s.onload=res;s.onerror=()=>rej(new Error('lib'));document.head.appendChild(s)});
 }
+// dígito de controlo GS1 (EAN-8, UPC-A, EAN-13, GTIN-14)
+function gs1ok(c){if(!/^\d+$/.test(c)||![8,12,13,14].includes(c.length))return false;
+  const d=[...c].map(Number),chk=d.pop();let s=0;d.reverse().forEach((x,i)=>s+=x*(i%2?1:3));return (10-s%10)%10===chk}
+function beep(){try{if(!actx)return;const o=actx.createOscillator(),g=actx.createGain();o.frequency.value=1650;g.gain.setValueAtTime(.08,actx.currentTime);g.gain.exponentialRampToValueAtTime(.0001,actx.currentTime+.12);o.connect(g).connect(actx.destination);o.start();o.stop(actx.currentTime+.13)}catch(e){}}
+function scanMsg(t){const m=$('#scanMsg');m.textContent=t||'';m.hidden=!t}
+function onDecode(text,res){
+  if(busyCode)return;
+  const code=String(text).replace(/\D/g,''),fmt=res?.result?.format?.formatName||'';
+  if(code.length<6)return;
+  if(fmt!=='UPC_E'&&!gs1ok(code))return; // leitura corrompida: ignora e continua a tentar
+  const now=performance.now();
+  // só aceita quando o mesmo código é lido duas vezes seguidas (evita leituras erradas)
+  if(code!==lastCode||now-lastT>1500){lastCode=code;lastT=now;scanMsg('A confirmar…');return}
+  busyCode=true;lastCode='';beep();$('#scanWrap').classList.add('hit');
+  setTimeout(()=>stopCam().then(()=>lookup(code)),180);
+}
 $('#camStart').onclick=async()=>{
-  setStatus('<span class="spin"></span> A abrir a câmara…');
+  try{actx=actx||new (window.AudioContext||window.webkitAudioContext)();actx.resume()}catch(e){}
+  setStatus('<span class="spin"></span> A abrir a câmara…');busyCode=false;lastCode='';
   try{
     await loadQrLib();
     const F=Html5QrcodeSupportedFormats;
-    qr=qr||new Html5Qrcode('reader',{verbose:false,formatsToSupport:[F.EAN_13,F.EAN_8,F.UPC_A,F.UPC_E,F.CODE_128],experimentalFeatures:{useBarCodeDetectorIfSupported:true}});
+    qr=qr||new Html5Qrcode('reader',{verbose:false,formatsToSupport:[F.EAN_13,F.EAN_8,F.UPC_A,F.UPC_E],experimentalFeatures:{useBarCodeDetectorIfSupported:true}});
     $('#scanIdle').hidden=true;
-    await qr.start({facingMode:'environment'},{fps:12,qrbox:(w,h)=>({width:Math.floor(w*0.85),height:Math.floor(Math.min(h*0.5,w*0.45))}),aspectRatio:1.333},
-      code=>{if(busyCode)return;busyCode=true;stopCam().then(()=>lookup(code))},()=>{});
-    camOn=true;$('#scanWrap').classList.add('live');$('#camStop').hidden=false;setStatus('Aponta para o código de barras. Lê sozinho.');
+    await qr.start({facingMode:'environment'},{fps:15,disableFlip:true,
+      qrbox:(w,h)=>({width:Math.floor(w*0.86),height:Math.floor(Math.min(h*0.55,w*0.42))}),
+      videoConstraints:{facingMode:'environment',width:{ideal:1280},height:{ideal:960}}},onDecode,()=>{});
+    camOn=true;$('#scanWrap').classList.add('live');$('#camStop').hidden=false;
+    await tuneCam();
+    setStatus('');scanMsg('Aponta para o código de barras');
+    clearTimeout(hintTimer);hintTimer=setTimeout(()=>{if(camOn&&!busyCode)scanMsg(zoomOpts.length>1?'Desfocado? Afasta-te ou toca em '+zoomLabel(zoomIx+1):'Desfocado? Afasta-te um pouco e procura luz')},7000);
   }catch(e){
-    $('#scanIdle').hidden=false;camOn=false;
+    $('#scanIdle').hidden=false;camOn=false;$('#scanWrap').classList.remove('live');
     const n=e?.name||String(e);
     setStatus(/NotAllowed|Permission/i.test(n)?'Sem acesso à câmara. Ativa em Definições → Safari → Câmara, ou escreve o código à mão.':
       /lib/.test(e?.message||'')?'Não consegui carregar o leitor. Confirma que o ficheiro html5-qrcode.min.js está no GitHub.':'Não consegui abrir a câmara. Podes escrever o código à mão.');
   }
 };
+// zoom, foco contínuo e lanterna, quando o telemóvel deixa
+const zoomLabel=i=>{const z=zoomOpts[(i+zoomOpts.length)%zoomOpts.length];return (z%1?z.toFixed(1).replace('.',','):z)+'×'};
+async function tuneCam(){
+  zoomOpts=[];zoomIx=0;torchOn=false;let caps={};
+  try{caps=qr.getRunningTrackCapabilities()||{}}catch(e){}
+  const adv={};
+  if(Array.isArray(caps.focusMode)&&caps.focusMode.includes('continuous'))adv.focusMode='continuous';
+  if(caps.zoom&&caps.zoom.max>=1.5){
+    const mn=Math.max(1,caps.zoom.min||1),mx=caps.zoom.max;
+    zoomOpts=[mn,Math.min(2,mx)];if(mx>=3)zoomOpts.push(3);
+    zoomOpts=[...new Set(zoomOpts)];zoomIx=1; // começa em 2×: a lente principal foca melhor de longe
+    adv.zoom=zoomOpts[zoomIx];
+  }
+  if(Object.keys(adv).length){try{await qr.applyVideoConstraints({advanced:[adv]})}catch(e){}}
+  $('#zoomBtn').hidden=zoomOpts.length<2;$('#zoomBtn').textContent=zoomOpts.length?zoomLabel(zoomIx):'';
+  $('#torchBtn').hidden=!caps.torch;$('#torchBtn').setAttribute('aria-pressed','false');
+}
+$('#zoomBtn').onclick=async()=>{if(!camOn||zoomOpts.length<2)return;zoomIx=(zoomIx+1)%zoomOpts.length;
+  try{await qr.applyVideoConstraints({advanced:[{zoom:zoomOpts[zoomIx]}]})}catch(e){}$('#zoomBtn').textContent=zoomLabel(zoomIx)};
+$('#torchBtn').onclick=async()=>{if(!camOn)return;torchOn=!torchOn;
+  try{await qr.applyVideoConstraints({advanced:[{torch:torchOn}]})}catch(e){torchOn=false}$('#torchBtn').setAttribute('aria-pressed',torchOn)};
 async function stopCam(){
+  clearTimeout(hintTimer);
   if(qr&&camOn){try{await qr.stop()}catch(e){}try{qr.clear()}catch(e){}}
-  camOn=false;$('#scanIdle').hidden=false;$('#scanWrap').classList.remove('live');$('#camStop').hidden=true;
+  camOn=false;scanMsg('');$('#zoomBtn').hidden=true;$('#torchBtn').hidden=true;
+  $('#scanIdle').hidden=false;$('#scanWrap').classList.remove('live','hit');$('#camStop').hidden=true;
 }
 $('#camStop').onclick=()=>{stopCam();setStatus('')};
-$('#codeGo').onclick=()=>{const c=$('#codeIn').value.replace(/\D/g,'');if(c.length<8){setStatus('O código tem de ter pelo menos 8 dígitos.');return}lookup(c)};
+// a câmara desliga-se se saíres da app, para não ficar presa
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&camOn)stopCam()});
+$('#codeGo').onclick=()=>{const c=$('#codeIn').value.replace(/\D/g,'');
+  if(c.length<8){setStatus('O código tem de ter pelo menos 8 dígitos.');return}
+  if([8,12,13,14].includes(c.length)&&!gs1ok(c)){setStatus('Este código parece ter um dígito trocado. Confirma o número por baixo das barras.');return}
+  lookup(c)};
 $('#codeIn').addEventListener('keydown',e=>{if(e.key==='Enter')$('#codeGo').click()});
+// variantes do mesmo produto: UPC-A (12) ⇄ EAN-13 com 0 à frente
+function codeVariants(c){const v=[c];if(c.length===12)v.push('0'+c);if(c.length===13&&c[0]==='0')v.push(c.slice(1));if(c.length===14&&c[0]==='0')v.push(c.slice(1));return v}
 const num=v=>{const n=parseFloat(v);return isFinite(n)?n:0};
 async function lookup(code){
   busyCode=true;closeSheet();$('#codeIn').value=code;setStatus('');
-  const ac=new AbortController();let p=LS.get('off:'+code);
+  const ac=new AbortController();let p=LS.get('off:'+code),timedOut=false;
   if(!p)showLoader('codigo',()=>ac.abort());
   try{
     if(!p){
-      const r=await fetch(`https://world.openfoodfacts.org/api/v2/product/${code}.json?fields=product_name_pt,product_name,generic_name_pt,brands,quantity,serving_quantity,serving_size,nutriments,nutriscore_grade,nova_group,image_front_small_url`,{signal:ac.signal});
-      if(r.status===404){notFound(code);return}
-      if(!r.ok)throw new Error('http');
-      const j=await r.json();
-      if(j.status===0||!j.product){notFound(code);return}
+      const to=setTimeout(()=>{timedOut=true;ac.abort()},12000);let j=null;
+      try{
+        for(const v of codeVariants(code)){
+          const r=await fetch(`https://world.openfoodfacts.org/api/v2/product/${v}.json?fields=product_name_pt,product_name,generic_name_pt,brands,quantity,serving_quantity,serving_size,nutriments,nutriscore_grade,nova_group,image_front_small_url`,{signal:ac.signal});
+          if(r.status===404)continue;
+          if(!r.ok)throw new Error('http');
+          const x=await r.json();
+          if(x.status!==0&&x.product){j=x;break}
+        }
+      }finally{clearTimeout(to)}
+      if(!j){notFound(code);return}
       const d=j.product,n=d.nutriments||{};
       let kcal=num(n['energy-kcal_100g']);if(!kcal&&n.energy_100g)kcal=num(n.energy_100g)/4.184;
       if(!kcal&&!num(n.proteins_100g)&&!num(n.carbohydrates_100g)){notFound(code,d.product_name_pt||d.product_name);return}
@@ -815,7 +882,8 @@ async function lookup(code){
     }
     hideLoader();addRecente(p);renderProduct(p);
   }catch(e){
-    hideLoader();if(e?.name==='AbortError')return;
+    hideLoader();if(e?.name==='AbortError'&&!timedOut)return;
+    if(timedOut){setStatus('O Open Food Facts está lento. Tenta outra vez daqui a pouco.');return}
     setStatus(e instanceof TypeError?'Sem ligação à internet. Tenta outra vez quando tiveres rede.':'O Open Food Facts não respondeu. Tenta outra vez daqui a pouco.');
   }finally{busyCode=false;hideLoader()}
 }
